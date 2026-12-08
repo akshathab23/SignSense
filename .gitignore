@@ -1,0 +1,32 @@
+﻿# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.venv/
+venv/
+env/
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Trained models and generated files
+*.pkl
+*.pickle
+*.joblib
+*.model
+
+# Dataset and uploaded data
+data/
+dataset/
+datasets/
+uploads/
+*.zip
+
+# OS and editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
