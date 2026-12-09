@@ -19,8 +19,10 @@ from data_utils import (
     DEFAULT_IMAGE_SIZE,
     MIN_RECOMMENDED_IMAGES,
     NUM_AUGMENTATIONS,
+    OFFICIAL_DATASET_CACHE_DIR,
     cleanup_temp_dir,
     collect_valid_image_samples,
+    download_and_prepare_official_dataset,
     find_dataset_structure,
     load_and_preprocess_dataset,
     preprocess_single_uploaded_image,
@@ -249,20 +251,75 @@ if page == "Home":
 elif page == "Dataset":
     st.header("Dataset Upload & Explorer")
     st.write(
-        "Upload a `.zip` file. Folder names are used as class labels "
+        "Load the official **SignSense Dataset** automatically from GitHub Releases, "
+        "or upload a `.zip` file manually as a fallback. Folder names are used as class labels "
         "(supported: `.jpg`, `.jpeg`, `.png`)."
     )
 
+    st.subheader("Option 1: Automatic Dataset Download (Recommended)")
+    st.caption(
+        "Downloads the verified 12,637-image, 26-class (`a`–`z`) dataset (~115 MB), "
+        "verifies its SHA-256 checksum, and caches it locally for this runtime. "
+        "Note: On cloud platforms like Render, temporary storage is ephemeral, so the dataset "
+        "may need to be downloaded again after an instance restart or redeployment."
+    )
+
+    if st.button("⬇️ Load Official SignSense Dataset (12,637 images, 26 classes)", type="primary"):
+        if (
+            st.session_state.get("dataset_signature") == "official_v1.0_dataset_ISL"
+            and st.session_state.get("dataset_info") is not None
+        ):
+            st.info("Official dataset is already loaded in this session.")
+        else:
+            dl_box = st.empty()
+            dl_bar = st.progress(0.0)
+
+            def _on_dl_progress(msg: str, frac: float) -> None:
+                dl_box.info(msg)
+                dl_bar.progress(frac)
+
+            try:
+                res_dl = download_and_prepare_official_dataset(
+                    progress_callback=_on_dl_progress
+                )
+                prev_dir = st.session_state.get("extracted_dir")
+                if prev_dir and not prev_dir.startswith(OFFICIAL_DATASET_CACHE_DIR):
+                    cleanup_temp_dir(prev_dir)
+
+                st.session_state["feature_cache"] = None
+                st.session_state["feature_cache_key"] = None
+                _reset_training()
+
+                st.session_state["extracted_dir"] = res_dl["extracted_dir"]
+                st.session_state["dataset_info"] = res_dl["dataset_info"]
+                st.session_state["dataset_signature"] = "official_v1.0_dataset_ISL"
+
+                if res_dl["from_cache"]:
+                    st.success("Loaded official dataset from local runtime cache (12,637 images, 26 classes)!")
+                else:
+                    st.success("Official dataset downloaded, verified (SHA-256), and extracted successfully!")
+            except ValueError as err:
+                st.error(f"Automatic Download Error: {err}")
+            except Exception as err:
+                st.error(f"Unexpected error during download: {err}")
+            finally:
+                dl_box.empty()
+                dl_bar.empty()
+
+    st.divider()
+    st.subheader("Option 2: Manual ZIP Upload (Fallback)")
     uploaded_zip = st.file_uploader(
         "Upload Sign Language Dataset (.zip)", type=["zip"],
-        help="ZIP archive containing folders named by sign class (A/, B/, C/, …).",
+        help="Fallback option: upload a ZIP archive containing folders named by sign class (A/, B/, C/, …).",
     )
 
     if uploaded_zip is not None:
         sig = f"{uploaded_zip.name}_{uploaded_zip.size}"
         if st.session_state["dataset_signature"] != sig:
             with st.spinner("Safely extracting and analysing dataset…"):
-                cleanup_temp_dir(st.session_state.get("extracted_dir"))
+                prev_dir = st.session_state.get("extracted_dir")
+                if prev_dir and not prev_dir.startswith(OFFICIAL_DATASET_CACHE_DIR):
+                    cleanup_temp_dir(prev_dir)
                 for k in ("extracted_dir", "dataset_info", "dataset_signature",
                           "feature_cache", "feature_cache_key"):
                     st.session_state[k] = None

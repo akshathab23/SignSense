@@ -466,6 +466,151 @@ def test_14_nonsquare_letterboxing_preserves_aspect_ratio():
     print(f"[PASS] 14. Non-square letterboxing preserves aspect ratio (w={width_px}, h={height_px})")
 
 
+def test_15_sha256_and_official_validation():
+    """Verify SHA-256 computation and 26-class / 12,637-image validation."""
+    import hashlib
+    import tempfile
+
+    with tempfile.NamedTemporaryFile(delete=False) as tf:
+        tf.write(b"signsense-sha256-test")
+        tmp_path = tf.name
+    try:
+        expected = hashlib.sha256(b"signsense-sha256-test").hexdigest()
+        assert data_utils.compute_file_sha256(tmp_path) == expected
+    finally:
+        import os
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
+    # Reject wrong class count / missing classes
+    try:
+        data_utils.validate_official_dataset({"num_classes": 5, "class_names": ["a", "b", "c", "d", "e"], "total_images": 12637})
+        raise AssertionError("Expected ValueError for missing classes")
+    except ValueError as e:
+        assert "26 classes" in str(e)
+
+    # Reject wrong image count
+    all_26 = [chr(c) for c in range(ord("a"), ord("z") + 1)]
+    try:
+        data_utils.validate_official_dataset({"num_classes": 26, "class_names": all_26, "total_images": 100})
+        raise AssertionError("Expected ValueError for wrong image count")
+    except ValueError as e:
+        assert "12,637" in str(e)
+
+    # Accept valid 26 classes + 12,637 images
+    data_utils.validate_official_dataset({"num_classes": 26, "class_names": all_26, "total_images": 12637})
+    print("[PASS] 15. SHA-256 and official 26-class / 12,637-image validation")
+
+
+def test_16_download_caching_checksum_and_interruption():
+    """
+    Verify automatic download workflow:
+    - Successful download + SHA-256 verification + extraction + validation
+    - Repeated load reuses local cache without calling urlopen again
+    - Checksum mismatch removes corrupted archive and raises ValueError
+    - Interrupted download cleans up .part file and raises ValueError
+    """
+    import hashlib
+    import os
+    import tempfile
+    import urllib.error
+    from unittest.mock import patch
+
+    # Build a minimal valid 26-class ZIP in memory
+    zbuf = io.BytesIO()
+    all_26 = [chr(c) for c in range(ord("a"), ord("z") + 1)]
+    img_bytes = _make_image_bytes(0, 0, size=32, mode="RGB")
+    with zipfile.ZipFile(zbuf, "w") as zf:
+        for cls in all_26:
+            zf.writestr(f"{cls}/img_1.jpg", img_bytes)
+    zip_bytes = zbuf.getvalue()
+    zip_sha256 = hashlib.sha256(zip_bytes).hexdigest()
+
+    class _FakeResp:
+        def __init__(self, payload: bytes, advertised_len: int = None):
+            self._buf = io.BytesIO(payload)
+            cl = str(len(payload) if advertised_len is None else advertised_len)
+            self.headers = {"Content-Length": cl}
+
+        def read(self, n: int = -1) -> bytes:
+            return self._buf.read(n)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    cache_dir = tempfile.mkdtemp(prefix="signsense_dl_test_")
+    try:
+        # Temporarily set expected count to 26 for this small test ZIP
+        with patch.object(data_utils, "OFFICIAL_DATASET_EXPECTED_IMAGES", 26):
+            # 1. Successful download
+            with patch("urllib.request.urlopen", return_value=_FakeResp(zip_bytes)) as mock_open:
+                res1 = data_utils.download_and_prepare_official_dataset(
+                    cache_dir=cache_dir,
+                    url="https://example.com/dataset_ISL.zip",
+                    expected_sha256=zip_sha256,
+                )
+                assert res1["from_cache"] is False
+                assert res1["dataset_info"]["num_classes"] == 26
+                assert res1["dataset_info"]["total_images"] == 26
+                assert mock_open.call_count == 1
+
+            # 2. Repeated load must reuse local cache without redownloading
+            with patch("urllib.request.urlopen") as mock_open2:
+                res2 = data_utils.download_and_prepare_official_dataset(
+                    cache_dir=cache_dir,
+                    url="https://example.com/dataset_ISL.zip",
+                    expected_sha256=zip_sha256,
+                )
+                assert res2["from_cache"] is True
+                assert mock_open2.call_count == 0
+
+            # 3. Checksum mismatch must fail and remove bad ZIP
+            data_utils.cleanup_temp_dir(os.path.join(cache_dir, "extracted"))
+            with patch("urllib.request.urlopen", return_value=_FakeResp(zip_bytes)):
+                try:
+                    data_utils.download_and_prepare_official_dataset(
+                        cache_dir=cache_dir,
+                        url="https://example.com/dataset_ISL.zip",
+                        expected_sha256="0" * 64,
+                    )
+                    raise AssertionError("Expected ValueError for SHA-256 mismatch")
+                except ValueError as e:
+                    assert "SHA-256" in str(e)
+            assert not os.path.exists(os.path.join(cache_dir, "dataset_ISL.zip"))
+
+            # 4. Interrupted download must fail and clean up .part file
+            with patch("urllib.request.urlopen", return_value=_FakeResp(zip_bytes[:100], advertised_len=len(zip_bytes))):
+                try:
+                    data_utils.download_and_prepare_official_dataset(
+                        cache_dir=cache_dir,
+                        url="https://example.com/dataset_ISL.zip",
+                        expected_sha256=zip_sha256,
+                    )
+                    raise AssertionError("Expected ValueError for interrupted download")
+                except ValueError as e:
+                    assert "interrupted" in str(e).lower()
+            assert not os.path.exists(os.path.join(cache_dir, "dataset_ISL.zip.part"))
+
+            # 5. Network error must raise understandable ValueError
+            with patch("urllib.request.urlopen", side_effect=urllib.error.URLError("offline")):
+                try:
+                    data_utils.download_and_prepare_official_dataset(
+                        cache_dir=cache_dir,
+                        url="https://example.com/dataset_ISL.zip",
+                        expected_sha256=zip_sha256,
+                    )
+                    raise AssertionError("Expected ValueError for URLError")
+                except ValueError as e:
+                    assert "Could not download dataset" in str(e)
+    finally:
+        data_utils.cleanup_temp_dir(cache_dir)
+
+    print("[PASS] 16. Download, SHA-256 check, local caching, and interruption handling")
+
+
 # ==============================================================================
 # RUNNER
 # ==============================================================================
@@ -485,6 +630,8 @@ if __name__ == "__main__":
         test_12_selected_model_uses_correct_feature_method,
         test_13_rgba_transparency_white_background,
         test_14_nonsquare_letterboxing_preserves_aspect_ratio,
+        test_15_sha256_and_official_validation,
+        test_16_download_caching_checksum_and_interruption,
     ]
     failures = []
     for t in tests:

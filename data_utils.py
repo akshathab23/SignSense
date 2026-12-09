@@ -18,10 +18,13 @@ Beginner Tips:
   NUM_AUGMENTATIONS in this file and pass num_augmentations= to extract_features_from_paths.
 """
 
+import hashlib
 import os
 import shutil
 import tempfile
 import time
+import urllib.error
+import urllib.request
 import zipfile
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -48,6 +51,19 @@ SUPPORTED_IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png")
 
 # Minimum recommended genuine images for this project
 MIN_RECOMMENDED_IMAGES = 1000
+
+# Official SignSense dataset (GitHub Release v1.0-dataset)
+OFFICIAL_DATASET_URL = (
+    "https://github.com/akshathab23/SignSense/releases/download/v1.0-dataset/dataset_ISL.zip"
+)
+OFFICIAL_DATASET_SHA256 = (
+    "b6e253c70ee65d6cbd3805e6ed2a0656673bbf3e0684c6e9ea2011f3caa6fb78"
+)
+OFFICIAL_DATASET_EXPECTED_IMAGES = 12637
+OFFICIAL_DATASET_EXPECTED_CLASSES = [chr(c) for c in range(ord("a"), ord("z") + 1)]
+OFFICIAL_DATASET_CACHE_DIR = os.path.join(
+    tempfile.gettempdir(), "signsense_official_dataset"
+)
 
 
 # ==============================================================================
@@ -127,6 +143,186 @@ def safe_extract_zip(uploaded_zip, extract_to: str = None) -> str:
         raise
 
     return extract_to
+
+
+def compute_file_sha256(file_path: str) -> str:
+    """Compute the SHA-256 hex digest of a file using streaming chunks."""
+    sha256 = hashlib.sha256()
+    with open(file_path, "rb") as f:
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            sha256.update(chunk)
+    return sha256.hexdigest().lower()
+
+
+def validate_official_dataset(dataset_info: Dict) -> None:
+    """
+    Verify that the extracted official dataset contains all 26 classes (a-z)
+    and the expected 12,637 images.
+    """
+    actual_classes = dataset_info.get("class_names", [])
+    missing_classes = [
+        c for c in OFFICIAL_DATASET_EXPECTED_CLASSES if c not in actual_classes
+    ]
+    if missing_classes or dataset_info.get("num_classes") != len(OFFICIAL_DATASET_EXPECTED_CLASSES):
+        raise ValueError(
+            f"Dataset class validation failed. Expected 26 classes (a-z), "
+            f"found {dataset_info.get('num_classes')} classes. "
+            f"Missing: {', '.join(missing_classes) if missing_classes else 'none'}."
+        )
+
+    total_images = dataset_info.get("total_images", 0)
+    if total_images != OFFICIAL_DATASET_EXPECTED_IMAGES:
+        raise ValueError(
+            f"Dataset image count mismatch. Expected {OFFICIAL_DATASET_EXPECTED_IMAGES:,} "
+            f"images, found {total_images:,}."
+        )
+
+
+def download_file_with_progress(
+    url: str,
+    dest_path: str,
+    progress_callback: Optional[Callable[[int, int], None]] = None,
+    timeout: int = 30,
+) -> str:
+    """
+    Download a file from url to dest_path using a temporary .part file.
+    Raises ValueError on network errors or interrupted/incomplete transfers.
+    """
+    os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+    part_path = dest_path + ".part"
+    if os.path.exists(part_path):
+        os.remove(part_path)
+
+    req = urllib.request.Request(url, headers={"User-Agent": "SignSense/1.0"})
+    downloaded = 0
+
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as response, open(part_path, "wb") as out_f:
+            content_length = response.headers.get("Content-Length")
+            total_bytes = int(content_length) if content_length and content_length.isdigit() else 0
+
+            while True:
+                chunk = response.read(256 * 1024)
+                if not chunk:
+                    break
+                out_f.write(chunk)
+                downloaded += len(chunk)
+                if progress_callback is not None:
+                    progress_callback(downloaded, total_bytes)
+
+        if total_bytes > 0 and downloaded != total_bytes:
+            raise ValueError(
+                f"Download interrupted: received {downloaded:,} of {total_bytes:,} bytes."
+            )
+        if downloaded == 0:
+            raise ValueError("Downloaded file is empty (0 bytes).")
+
+        os.replace(part_path, dest_path)
+        return dest_path
+
+    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError) as exc:
+        if os.path.exists(part_path):
+            os.remove(part_path)
+        raise ValueError(
+            f"Could not download dataset from '{url}': {exc}. "
+            "You can still upload the dataset ZIP manually below."
+        ) from exc
+    except Exception:
+        if os.path.exists(part_path):
+            os.remove(part_path)
+        raise
+
+
+def download_and_prepare_official_dataset(
+    cache_dir: str = OFFICIAL_DATASET_CACHE_DIR,
+    url: str = OFFICIAL_DATASET_URL,
+    expected_sha256: str = OFFICIAL_DATASET_SHA256,
+    progress_callback: Optional[Callable[[str, float], None]] = None,
+) -> Dict:
+    """
+    Download (if not already cached locally), verify SHA-256 checksum, safely
+    extract, and validate the official 12,637-image, 26-class SignSense dataset.
+    """
+    def _notify(msg: str, frac: float) -> None:
+        if progress_callback is not None:
+            progress_callback(msg, min(1.0, max(0.0, frac)))
+
+    extract_dir = os.path.join(cache_dir, "extracted")
+    zip_path = os.path.join(cache_dir, "dataset_ISL.zip")
+
+    # 1. Reuse already-extracted local cache if valid
+    if os.path.isdir(extract_dir):
+        try:
+            info = find_dataset_structure(extract_dir)
+            validate_official_dataset(info)
+            _notify("Loaded official dataset from local cache.", 1.0)
+            return {
+                "extracted_dir": extract_dir,
+                "dataset_info": info,
+                "from_cache": True,
+            }
+        except ValueError:
+            cleanup_temp_dir(extract_dir)
+
+    os.makedirs(cache_dir, exist_ok=True)
+
+    # 2. Download ZIP if not already cached (or if cached ZIP fails checksum)
+    need_download = True
+    if os.path.isfile(zip_path):
+        _notify("Verifying cached archive checksum...", 0.70)
+        if compute_file_sha256(zip_path) == expected_sha256.lower():
+            need_download = False
+        else:
+            os.remove(zip_path)
+
+    if need_download:
+        def _on_chunk(done: int, total: int) -> None:
+            mb_done = done / (1024 * 1024)
+            if total > 0:
+                mb_total = total / (1024 * 1024)
+                _notify(
+                    f"Downloading dataset_ISL.zip: {mb_done:.1f} / {mb_total:.1f} MB",
+                    0.70 * (done / total),
+                )
+            else:
+                _notify(f"Downloading dataset_ISL.zip: {mb_done:.1f} MB", 0.35)
+
+        _notify("Starting download from GitHub Release...", 0.01)
+        download_file_with_progress(url, zip_path, progress_callback=_on_chunk)
+
+    # 3. Verify SHA-256 checksum BEFORE extraction
+    _notify("Verifying SHA-256 checksum...", 0.75)
+    actual_sha256 = compute_file_sha256(zip_path)
+    if actual_sha256 != expected_sha256.lower():
+        if os.path.isfile(zip_path):
+            os.remove(zip_path)
+        raise ValueError(
+            f"SHA-256 checksum verification failed! Expected {expected_sha256}, "
+            f"got {actual_sha256}. Archive removed."
+        )
+
+    # 4. Safe extraction & dataset validation
+    _notify("Safely extracting dataset archive...", 0.85)
+    cleanup_temp_dir(extract_dir)
+    safe_extract_zip(zip_path, extract_to=extract_dir)
+
+    _notify("Validating 26 classes (a-z) and 12,637 images...", 0.95)
+    info = find_dataset_structure(extract_dir)
+    validate_official_dataset(info)
+
+    # Remove ZIP after successful extraction to save ephemeral /tmp space
+    if os.path.isfile(zip_path):
+        os.remove(zip_path)
+
+    _notify("Official dataset ready!", 1.0)
+    return {
+        "extracted_dir": extract_dir,
+        "dataset_info": info,
+        "from_cache": False,
+    }
 
 
 # ==============================================================================
