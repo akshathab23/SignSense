@@ -20,13 +20,16 @@ Tests:
 """
 
 import io
+import os
 import sys
 import zipfile
 
 import numpy as np
 from PIL import Image, ImageDraw
 
-sys.path.insert(0, r"d:\mltabl\SignSense")
+PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
 
 import data_utils
 import ml_model

@@ -12,6 +12,8 @@ Beginner Tips:
 
 import os
 
+import matplotlib
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import pandas as pd
 import streamlit as st
@@ -226,11 +228,11 @@ if page == "Home":
 
     st.subheader("How the Website Works")
     c1, c2, c3, c4, c5 = st.columns(5)
-    c1.info("**1. Download**\n\nGet a real sign dataset (e.g. SignAlphaSet from Mendeley Data).")
-    c2.info("**2. Upload**\n\nUpload the `.zip` dataset in the **Dataset** section.")
-    c3.info("**3. Train**\n\nRun a comparison of Raw vs HOG models.")
-    c4.info("**4. Evaluate**\n\nSelect the best model based on actual test results.")
-    c5.info("**5. Predict**\n\nUpload a sign image — the selected model predicts the letter.")
+    c1.info("**1. Dataset**\n\nLoad the official 12,637-image dataset or upload your own `.zip` in **Dataset**.")
+    c2.info("**2. Load / Train**\n\nLoad pre-trained models instantly or train locally in **Train Model**.")
+    c3.info("**3. Compare**\n\nCompare Raw Pixels vs. HOG vs. HOG + Augmentation on the same test split.")
+    c4.info("**4. Evaluate**\n\nInspect accuracy, macro metrics, and confusion matrix in **Results**.")
+    c5.info("**5. Predict**\n\nUpload a sign image in **Prediction** to see the predicted letter.")
 
     st.subheader("Why Does Raw-Pixel Training Give Wrong Predictions on New Images?")
     st.markdown(
