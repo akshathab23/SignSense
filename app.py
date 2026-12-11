@@ -10,6 +10,7 @@ Beginner Tips:
 - Change N_ESTIMATORS / MAX_DEPTH to adjust Random Forest settings.
 """
 
+import gc
 import os
 
 import matplotlib
@@ -24,21 +25,22 @@ from data_utils import (
     MIN_RECOMMENDED_IMAGES,
     NUM_AUGMENTATIONS,
     OFFICIAL_DATASET_CACHE_DIR,
-    PRETRAINED_MODEL_SHA256,
+    PRETRAINED_SPLIT_ASSETS,
     cleanup_temp_dir,
     collect_valid_image_samples,
     download_and_prepare_official_dataset,
     find_dataset_structure,
     load_and_preprocess_dataset,
     preprocess_single_uploaded_image,
-    resolve_pretrained_model_path,
+    resolve_pretrained_asset_path,
     safe_extract_zip,
 )
 from ml_model import (
     DEFAULT_MAX_DEPTH,
     DEFAULT_N_ESTIMATORS,
     DEFAULT_RANDOM_STATE,
-    load_pretrained_bundle,
+    load_pretrained_metadata,
+    load_single_pretrained_model,
     plot_confusion_matrix,
     predict_sign,
     run_model_comparison,
@@ -408,57 +410,86 @@ elif page == "Train Model":
 
     st.subheader("Option 1: Load Pre-trained Models (Recommended for Render)")
     st.caption(
-        "Loads the pre-trained Models A, B, and C (`signsense_pretrained.joblib`) "
-        "without running memory-heavy training on the server. "
+        "Loads the pre-trained comparison metrics and the active model into memory "
+        "(one model at a time to stay within Render Free's 512 MB RAM limit). "
         "Works directly without downloading the dataset."
     )
     if st.button("📦 Load Pre-trained Models", type="primary"):
-        pt_box = st.empty()
-        pt_bar = st.progress(0.0)
+        if (
+            _selected_model_is_current()
+            and st.session_state.get("dataset_signature") == "official_v1.0_dataset_ISL"
+            and st.session_state.get("selected_result", {}).get("model") is not None
+        ):
+            st.info("Pre-trained models are already loaded in this session.")
+        else:
+            pt_box = st.empty()
+            pt_bar = st.progress(0.0)
 
-        def _on_pt_progress(msg: str, frac: float) -> None:
-            pt_box.info(msg)
-            pt_bar.progress(frac)
+            def _on_pt_progress(msg: str, frac: float) -> None:
+                pt_box.info(msg)
+                pt_bar.progress(frac)
 
-        try:
-            bundle_path = resolve_pretrained_model_path(
-                local_dir=os.path.dirname(os.path.abspath(__file__)),
-                progress_callback=_on_pt_progress,
-            )
-            pt_box.info("Loading and validating pre-trained models...")
-            pt_bar.progress(0.95)
-            bundle = load_pretrained_bundle(
-                bundle_path, expected_sha256=PRETRAINED_MODEL_SHA256
-            )
+            try:
+                _reset_training()
+                st.session_state["feature_cache"] = None
+                st.session_state["feature_cache_key"] = None
+                gc.collect()
 
-            comp = bundle["comparison_results"]
-            cfg = bundle["comparison_config"]
-            best_key = comp["best_key"]
+                meta_path = resolve_pretrained_asset_path(
+                    "meta",
+                    local_dir=os.path.dirname(os.path.abspath(__file__)),
+                    progress_callback=lambda m, f: _on_pt_progress(m, 0.15 * f),
+                )
+                _, _, expected_meta_sha = PRETRAINED_SPLIT_ASSETS["meta"]
+                meta = load_pretrained_metadata(meta_path, expected_sha256=expected_meta_sha)
 
-            st.session_state["dataset_signature"]  = cfg["dataset_signature"]
-            st.session_state["train_ratio_pct"]    = cfg["train_ratio_pct"]
-            st.session_state["random_seed"]        = cfg["random_seed"]
-            st.session_state["num_augmentations"]  = cfg["num_augmentations"]
-            st.session_state["comparison_results"] = comp
-            st.session_state["comparison_config"]  = cfg
-            st.session_state["selected_key"]       = best_key
-            st.session_state["selected_result"]    = comp["results"][best_key]
+                comp = meta["comparison_results"]
+                cfg = meta["comparison_config"]
+                best_key = comp["best_key"]
 
-            if bundle.get("version_warning"):
-                st.warning(bundle["version_warning"])
+                model_path = resolve_pretrained_asset_path(
+                    best_key,
+                    local_dir=os.path.dirname(os.path.abspath(__file__)),
+                    progress_callback=lambda m, f: _on_pt_progress(m, 0.15 + 0.75 * f),
+                )
+                _on_pt_progress(f"Loading Model {best_key} into memory...", 0.95)
+                _, _, expected_model_sha = PRETRAINED_SPLIT_ASSETS[best_key]
+                model = load_single_pretrained_model(
+                    model_path, expected_sha256=expected_model_sha
+                )
+                comp["results"][best_key]["model"] = model
+                comp["best_result"] = comp["results"][best_key]
 
-            st.success(
-                f"Pre-trained Models A, B, and C loaded! "
-                f"Best model: **{comp['results'][best_key]['label']}** "
-                f"({comp['results'][best_key]['accuracy']*100:.2f}% accuracy)."
-            )
-        except ValueError as err:
-            st.error(f"Pre-trained Model Error: {err}")
-        except Exception as err:
-            st.error(f"Failed to load pre-trained models: {err}")
-        finally:
-            pt_box.empty()
-            pt_bar.empty()
+                st.session_state["dataset_signature"]  = cfg["dataset_signature"]
+                st.session_state["train_ratio_pct"]    = cfg["train_ratio_pct"]
+                st.session_state["random_seed"]        = cfg["random_seed"]
+                st.session_state["num_augmentations"]  = cfg["num_augmentations"]
+                st.session_state["comparison_results"] = comp
+                st.session_state["comparison_config"]  = cfg
+                st.session_state["selected_key"]       = best_key
+                st.session_state["selected_result"]    = comp["results"][best_key]
+
+                if meta.get("version_warning"):
+                    st.warning(meta["version_warning"])
+
+                st.success(
+                    f"Pre-trained comparison metrics and active Model **{best_key}** loaded! "
+                    f"({comp['results'][best_key]['label']} — "
+                    f"{comp['results'][best_key]['accuracy']*100:.2f}% accuracy)."
+                )
+            except MemoryError:
+                st.error(
+                    "Out of memory while loading the pre-trained model. "
+                    "Please try restarting the session."
+                )
+            except ValueError as err:
+                st.error(f"Pre-trained Model Error: {err}")
+            except Exception as err:
+                st.error(f"Failed to load pre-trained models: {err}")
+            finally:
+                pt_box.empty()
+                pt_bar.empty()
+                gc.collect()
 
     st.divider()
     st.subheader("Option 2: Train Models Locally from Uploaded/Downloaded Dataset")
@@ -647,9 +678,49 @@ elif page == "Results":
         )
 
         if st.button("✅ Use Selected Model for Prediction"):
-            st.session_state["selected_key"]    = chosen_key
-            st.session_state["selected_result"] = comp["results"][chosen_key]
-            st.success(f"Model **{config_labels[chosen_key]}** is now active for prediction.")
+            if comp["results"][chosen_key].get("model") is None:
+                sw_box = st.empty()
+                sw_bar = st.progress(0.0)
+                try:
+                    # Release any other loaded model before loading the new one
+                    for k, entry in comp["results"].items():
+                        if k != chosen_key:
+                            entry["model"] = None
+                    st.session_state["selected_result"] = None
+                    gc.collect()
+
+                    model_path = resolve_pretrained_asset_path(
+                        chosen_key,
+                        local_dir=os.path.dirname(os.path.abspath(__file__)),
+                        progress_callback=lambda m, f: (
+                            sw_box.info(m),
+                            sw_bar.progress(0.90 * f),
+                        ),
+                    )
+                    sw_box.info(f"Loading Model {chosen_key} into memory...")
+                    sw_bar.progress(0.95)
+                    _, _, expected_sha = PRETRAINED_SPLIT_ASSETS[chosen_key]
+                    comp["results"][chosen_key]["model"] = load_single_pretrained_model(
+                        model_path, expected_sha256=expected_sha
+                    )
+                    st.session_state["selected_key"]    = chosen_key
+                    st.session_state["selected_result"] = comp["results"][chosen_key]
+                    st.success(f"Model **{config_labels[chosen_key]}** is now active for prediction.")
+                except MemoryError:
+                    st.error(
+                        f"Not enough memory to load Model {chosen_key} on this instance. "
+                        "Try Model A or Model B instead."
+                    )
+                except Exception as err:
+                    st.error(f"Failed to load Model {chosen_key}: {err}")
+                finally:
+                    sw_box.empty()
+                    sw_bar.empty()
+                    gc.collect()
+            else:
+                st.session_state["selected_key"]    = chosen_key
+                st.session_state["selected_result"] = comp["results"][chosen_key]
+                st.success(f"Model **{config_labels[chosen_key]}** is now active for prediction.")
 
         st.divider()
 
@@ -699,7 +770,7 @@ elif page == "Results":
 elif page == "Prediction":
     st.header("Sign Language Prediction")
 
-    if not _selected_model_is_current():
+    if not _selected_model_is_current() or st.session_state["selected_result"].get("model") is None:
         if st.session_state.get("comparison_results") is not None:
             st.warning(
                 "The model is outdated or no model has been selected. "

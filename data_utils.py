@@ -77,6 +77,30 @@ PRETRAINED_MODEL_CACHE_DIR = os.path.join(
     tempfile.gettempdir(), "signsense_pretrained_model"
 )
 
+# Split pre-trained assets on v1.0-models (keeps Render Free RAM < 512 MB by loading 1 model at a time)
+PRETRAINED_SPLIT_ASSETS = {
+    "meta": (
+        "signsense_meta.joblib",
+        "https://github.com/akshathab23/SignSense/releases/download/v1.0-models/signsense_meta.joblib",
+        "778a0cb63ea60bdb793fbeda8a634e2c3815f7831615a37206611232e5e1c137",
+    ),
+    "A": (
+        "signsense_model_A.joblib",
+        "https://github.com/akshathab23/SignSense/releases/download/v1.0-models/signsense_model_A.joblib",
+        "18575cbec141306b954c579ed8d684b27f1138d721d752069da802622423f404",
+    ),
+    "B": (
+        "signsense_model_B.joblib",
+        "https://github.com/akshathab23/SignSense/releases/download/v1.0-models/signsense_model_B.joblib",
+        "83c2dff26fae75ad61ced404812229fb3c5971be44e4ef572ee4e744d93a6c0d",
+    ),
+    "C": (
+        "signsense_model_C.joblib",
+        "https://github.com/akshathab23/SignSense/releases/download/v1.0-models/signsense_model_C.joblib",
+        "a2494fb41a7383ec7d70737d1b3f9dac2ebd75d4fb8fb3091bd105d866e1ed66",
+    ),
+}
+
 
 # ==============================================================================
 # ZIP EXTRACTION
@@ -343,13 +367,14 @@ def resolve_pretrained_model_path(
     expected_sha256: str = PRETRAINED_MODEL_SHA256,
     cache_dir: str = PRETRAINED_MODEL_CACHE_DIR,
     progress_callback: Optional[Callable[[str, float], None]] = None,
+    filename: str = PRETRAINED_MODEL_FILENAME,
 ) -> str:
     """
-    Locate and SHA-256-verify the pre-trained model artifact.
+    Locate and SHA-256-verify a pre-trained model artifact.
 
     Resolution order:
-    1. Local artifact in local_dir/signsense_pretrained.joblib (verified by SHA-256).
-    2. Cached remote artifact in cache_dir/signsense_pretrained.joblib (verified by SHA-256).
+    1. Local artifact in local_dir/filename (verified by SHA-256).
+    2. Cached remote artifact in cache_dir/filename (verified by SHA-256).
     3. Optional remote download from url (if configured), verified by SHA-256.
     """
     def _notify(msg: str, frac: float) -> None:
@@ -359,24 +384,24 @@ def resolve_pretrained_model_path(
     expected = expected_sha256.lower()
 
     # 1. Check local artifact first
-    local_path = os.path.join(local_dir, PRETRAINED_MODEL_FILENAME)
+    local_path = os.path.join(local_dir, filename)
     if os.path.isfile(local_path):
-        _notify("Verifying local pre-trained model SHA-256 checksum...", 0.50)
+        _notify(f"Verifying local {filename} SHA-256 checksum...", 0.50)
         actual = compute_file_sha256(local_path)
         if actual != expected:
             raise ValueError(
                 f"Local model checksum mismatch for '{local_path}'. "
                 f"Expected {expected}, got {actual}."
             )
-        _notify("Verified local pre-trained model artifact.", 1.0)
+        _notify(f"Verified local {filename}.", 1.0)
         return local_path
 
     # 2. Check cached remote artifact
-    cache_path = os.path.join(cache_dir, PRETRAINED_MODEL_FILENAME)
+    cache_path = os.path.join(cache_dir, filename)
     if os.path.isfile(cache_path):
-        _notify("Verifying cached pre-trained model SHA-256 checksum...", 0.50)
+        _notify(f"Verifying cached {filename} SHA-256 checksum...", 0.50)
         if compute_file_sha256(cache_path) == expected:
-            _notify("Verified cached pre-trained model artifact.", 1.0)
+            _notify(f"Verified cached {filename}.", 1.0)
             return cache_path
         os.remove(cache_path)
 
@@ -387,29 +412,53 @@ def resolve_pretrained_model_path(
             if total > 0:
                 mb_total = total / (1024 * 1024)
                 _notify(
-                    f"Downloading pre-trained models: {mb_done:.1f} / {mb_total:.1f} MB",
+                    f"Downloading {filename}: {mb_done:.1f} / {mb_total:.1f} MB",
                     0.85 * (done / total),
                 )
             else:
-                _notify(f"Downloading pre-trained models: {mb_done:.1f} MB", 0.40)
+                _notify(f"Downloading {filename}: {mb_done:.1f} MB", 0.40)
 
-        _notify("Downloading pre-trained model artifact...", 0.05)
+        _notify(f"Downloading {filename}...", 0.05)
         download_file_with_progress(url.strip(), cache_path, progress_callback=_on_chunk)
 
-        _notify("Verifying downloaded model SHA-256 checksum...", 0.92)
+        _notify(f"Verifying {filename} SHA-256 checksum...", 0.92)
         actual = compute_file_sha256(cache_path)
         if actual != expected:
             if os.path.isfile(cache_path):
                 os.remove(cache_path)
             raise ValueError(
-                f"Downloaded model checksum mismatch! Expected {expected}, got {actual}."
+                f"Downloaded checksum mismatch for {filename}! Expected {expected}, got {actual}."
             )
-        _notify("Pre-trained model artifact verified!", 1.0)
+        _notify(f"{filename} verified!", 1.0)
         return cache_path
 
     raise ValueError(
-        f"Pre-trained model '{PRETRAINED_MODEL_FILENAME}' was not found locally "
+        f"Pre-trained artifact '{filename}' was not found locally "
         "and no remote download URL is configured."
+    )
+
+
+def resolve_pretrained_asset_path(
+    asset_key: str,
+    local_dir: str = os.path.dirname(os.path.abspath(__file__)),
+    cache_dir: str = PRETRAINED_MODEL_CACHE_DIR,
+    progress_callback: Optional[Callable[[str, float], None]] = None,
+) -> str:
+    """
+    Locate, download if needed, and SHA-256-verify a single split pre-trained
+    asset ('meta', 'A', 'B', or 'C').
+    """
+    if asset_key not in PRETRAINED_SPLIT_ASSETS:
+        raise ValueError(f"Unknown pre-trained asset key: '{asset_key}'.")
+
+    filename, url, expected_sha256 = PRETRAINED_SPLIT_ASSETS[asset_key]
+    return resolve_pretrained_model_path(
+        local_dir=local_dir,
+        url=url,
+        expected_sha256=expected_sha256,
+        cache_dir=cache_dir,
+        progress_callback=progress_callback,
+        filename=filename,
     )
 
 

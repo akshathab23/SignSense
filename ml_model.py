@@ -15,6 +15,7 @@ Beginner Tips:
 - Both are editable without touching any other part of the code.
 """
 
+import gc
 import os
 import time
 from typing import Callable, Dict, List, Optional, Tuple
@@ -658,3 +659,73 @@ def load_pretrained_bundle(
     bundle["version_warning"] = version_warning
 
     return bundle
+
+
+def load_pretrained_metadata(
+    meta_path: str,
+    expected_sha256: Optional[str] = None,
+) -> Dict:
+    """
+    Verify SHA-256 and load only the lightweight (~3.4 KB) comparison metadata
+    and genuine evaluation metrics for Models A, B, and C (without loading any
+    RandomForestClassifier trees into RAM).
+    """
+    if not meta_path or not os.path.isfile(meta_path):
+        raise ValueError(f"Pre-trained metadata file not found: '{meta_path}'.")
+
+    if expected_sha256:
+        actual = compute_file_sha256(meta_path)
+        if actual != expected_sha256.lower():
+            raise ValueError(
+                f"Metadata SHA-256 mismatch. Expected {expected_sha256}, got {actual}."
+            )
+
+    meta = joblib.load(meta_path)
+    if not isinstance(meta, dict) or "comparison_results" not in meta or "comparison_config" not in meta:
+        raise ValueError("Invalid pre-trained metadata format.")
+
+    comp = meta["comparison_results"]
+    for k in ("A", "B", "C"):
+        if k not in comp.get("results", {}):
+            raise ValueError(f"Metadata missing entry for Model '{k}'.")
+        comp["results"][k].setdefault("model", None)
+
+    best_key = comp.get("best_key")
+    if best_key not in comp["results"]:
+        raise ValueError(f"Invalid best_key '{best_key}' in metadata.")
+    comp["best_result"] = comp["results"][best_key]
+
+    versions = meta.get("versions", {})
+    saved_sklearn = versions.get("scikit_learn")
+    meta["version_warning"] = (
+        f"Model was trained with scikit-learn {saved_sklearn}, "
+        f"but current runtime has {sklearn.__version__}."
+        if saved_sklearn and saved_sklearn != sklearn.__version__
+        else None
+    )
+    return meta
+
+
+def load_single_pretrained_model(
+    model_path: str,
+    expected_sha256: Optional[str] = None,
+) -> RandomForestClassifier:
+    """
+    Verify SHA-256 and load a single fitted RandomForestClassifier from disk,
+    running gc.collect() to free temporary decompression buffers.
+    """
+    if not model_path or not os.path.isfile(model_path):
+        raise ValueError(f"Pre-trained model file not found: '{model_path}'.")
+
+    if expected_sha256:
+        actual = compute_file_sha256(model_path)
+        if actual != expected_sha256.lower():
+            raise ValueError(
+                f"Model SHA-256 mismatch. Expected {expected_sha256}, got {actual}."
+            )
+
+    model = joblib.load(model_path)
+    if not hasattr(model, "predict"):
+        raise ValueError("Loaded artifact is not a valid scikit-learn classifier.")
+    gc.collect()
+    return model
