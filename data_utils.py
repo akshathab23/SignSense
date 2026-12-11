@@ -65,6 +65,18 @@ OFFICIAL_DATASET_CACHE_DIR = os.path.join(
     tempfile.gettempdir(), "signsense_official_dataset"
 )
 
+# Pre-trained model bundle (optional remote URL configurable when published)
+PRETRAINED_MODEL_FILENAME = "signsense_pretrained.joblib"
+PRETRAINED_MODEL_SHA256 = (
+    "10a96ccc72420f936de10fa84dae83aa77abf19f63beff470c176534ac4998de"
+)
+PRETRAINED_MODEL_URL: Optional[str] = (
+    "https://github.com/akshathab23/SignSense/releases/download/v1.0-models/signsense_pretrained.joblib"
+)
+PRETRAINED_MODEL_CACHE_DIR = os.path.join(
+    tempfile.gettempdir(), "signsense_pretrained_model"
+)
+
 
 # ==============================================================================
 # ZIP EXTRACTION
@@ -323,6 +335,82 @@ def download_and_prepare_official_dataset(
         "dataset_info": info,
         "from_cache": False,
     }
+
+
+def resolve_pretrained_model_path(
+    local_dir: str = os.path.dirname(os.path.abspath(__file__)),
+    url: Optional[str] = PRETRAINED_MODEL_URL,
+    expected_sha256: str = PRETRAINED_MODEL_SHA256,
+    cache_dir: str = PRETRAINED_MODEL_CACHE_DIR,
+    progress_callback: Optional[Callable[[str, float], None]] = None,
+) -> str:
+    """
+    Locate and SHA-256-verify the pre-trained model artifact.
+
+    Resolution order:
+    1. Local artifact in local_dir/signsense_pretrained.joblib (verified by SHA-256).
+    2. Cached remote artifact in cache_dir/signsense_pretrained.joblib (verified by SHA-256).
+    3. Optional remote download from url (if configured), verified by SHA-256.
+    """
+    def _notify(msg: str, frac: float) -> None:
+        if progress_callback is not None:
+            progress_callback(msg, min(1.0, max(0.0, frac)))
+
+    expected = expected_sha256.lower()
+
+    # 1. Check local artifact first
+    local_path = os.path.join(local_dir, PRETRAINED_MODEL_FILENAME)
+    if os.path.isfile(local_path):
+        _notify("Verifying local pre-trained model SHA-256 checksum...", 0.50)
+        actual = compute_file_sha256(local_path)
+        if actual != expected:
+            raise ValueError(
+                f"Local model checksum mismatch for '{local_path}'. "
+                f"Expected {expected}, got {actual}."
+            )
+        _notify("Verified local pre-trained model artifact.", 1.0)
+        return local_path
+
+    # 2. Check cached remote artifact
+    cache_path = os.path.join(cache_dir, PRETRAINED_MODEL_FILENAME)
+    if os.path.isfile(cache_path):
+        _notify("Verifying cached pre-trained model SHA-256 checksum...", 0.50)
+        if compute_file_sha256(cache_path) == expected:
+            _notify("Verified cached pre-trained model artifact.", 1.0)
+            return cache_path
+        os.remove(cache_path)
+
+    # 3. Optional verified remote download
+    if url and url.strip():
+        def _on_chunk(done: int, total: int) -> None:
+            mb_done = done / (1024 * 1024)
+            if total > 0:
+                mb_total = total / (1024 * 1024)
+                _notify(
+                    f"Downloading pre-trained models: {mb_done:.1f} / {mb_total:.1f} MB",
+                    0.85 * (done / total),
+                )
+            else:
+                _notify(f"Downloading pre-trained models: {mb_done:.1f} MB", 0.40)
+
+        _notify("Downloading pre-trained model artifact...", 0.05)
+        download_file_with_progress(url.strip(), cache_path, progress_callback=_on_chunk)
+
+        _notify("Verifying downloaded model SHA-256 checksum...", 0.92)
+        actual = compute_file_sha256(cache_path)
+        if actual != expected:
+            if os.path.isfile(cache_path):
+                os.remove(cache_path)
+            raise ValueError(
+                f"Downloaded model checksum mismatch! Expected {expected}, got {actual}."
+            )
+        _notify("Pre-trained model artifact verified!", 1.0)
+        return cache_path
+
+    raise ValueError(
+        f"Pre-trained model '{PRETRAINED_MODEL_FILENAME}' was not found locally "
+        "and no remote download URL is configured."
+    )
 
 
 # ==============================================================================

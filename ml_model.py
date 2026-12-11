@@ -15,13 +15,16 @@ Beginner Tips:
 - Both are editable without touching any other part of the code.
 """
 
+import os
 import time
 from typing import Callable, Dict, List, Optional, Tuple
 
+import joblib
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import seaborn as sns
+import sklearn
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.metrics import (
     accuracy_score,
@@ -36,6 +39,7 @@ from sklearn.model_selection import train_test_split
 from data_utils import (
     DEFAULT_IMAGE_SIZE,
     NUM_AUGMENTATIONS,
+    compute_file_sha256,
     extract_raw_and_hog_from_paths,
 )
 
@@ -563,3 +567,92 @@ def predict_sign(
         )
 
     return predicted_label, probabilities_df
+
+
+def load_pretrained_bundle(
+    bundle_path: str,
+    expected_sha256: Optional[str] = None,
+) -> Dict:
+    """
+    Verify SHA-256 (when provided), load a pre-trained SignSense .joblib bundle,
+    and validate all required keys and Model A/B/C entries.
+    """
+    if not bundle_path or not os.path.isfile(bundle_path):
+        raise ValueError(f"Pre-trained model file not found: '{bundle_path}'.")
+
+    if expected_sha256:
+        actual_sha256 = compute_file_sha256(bundle_path)
+        if actual_sha256 != expected_sha256.lower():
+            raise ValueError(
+                f"Pre-trained model SHA-256 mismatch. Expected {expected_sha256}, "
+                f"got {actual_sha256}."
+            )
+
+    try:
+        bundle = joblib.load(bundle_path)
+    except Exception as exc:
+        raise ValueError(f"Failed to load pre-trained model file: {exc}") from exc
+
+    if not isinstance(bundle, dict):
+        raise ValueError("Invalid pre-trained model format: expected a dictionary.")
+
+    for req_key in ("comparison_results", "comparison_config", "versions"):
+        if req_key not in bundle:
+            raise ValueError(f"Pre-trained model bundle is missing '{req_key}'.")
+
+    comp = bundle["comparison_results"]
+    if not isinstance(comp, dict):
+        raise ValueError("Invalid 'comparison_results' in pre-trained bundle.")
+
+    for req_comp_key in ("results", "comparison_df", "best_key", "best_result"):
+        if req_comp_key not in comp:
+            raise ValueError(f"Pre-trained 'comparison_results' is missing '{req_comp_key}'.")
+
+    results = comp["results"]
+    if not isinstance(results, dict):
+        raise ValueError("Invalid 'results' mapping in pre-trained bundle.")
+
+    required_entry_keys = (
+        "model",
+        "feature_method",
+        "image_size",
+        "label",
+        "accuracy",
+        "precision_macro",
+        "recall_macro",
+        "f1_macro",
+        "precision_weighted",
+        "recall_weighted",
+        "f1_weighted",
+        "training_time_sec",
+        "test_samples",
+        "confusion_matrix",
+        "report_df",
+        "class_names",
+    )
+    for model_key in ("A", "B", "C"):
+        if model_key not in results:
+            raise ValueError(f"Pre-trained bundle is missing Model '{model_key}'.")
+        entry = results[model_key]
+        if not isinstance(entry, dict):
+            raise ValueError(f"Invalid entry for Model '{model_key}' in pre-trained bundle.")
+        for field in required_entry_keys:
+            if field not in entry:
+                raise ValueError(
+                    f"Model '{model_key}' in pre-trained bundle is missing '{field}'."
+                )
+
+    if comp["best_key"] not in results:
+        raise ValueError(f"Invalid best_key '{comp['best_key']}' in pre-trained bundle.")
+
+    versions = bundle.get("versions", {})
+    saved_sklearn = versions.get("scikit_learn")
+    version_warning = None
+    if saved_sklearn and saved_sklearn != sklearn.__version__:
+        version_warning = (
+            f"Model was trained with scikit-learn {saved_sklearn}, "
+            f"but current runtime has {sklearn.__version__}."
+        )
+    bundle["version_warning"] = version_warning
+
+    return bundle

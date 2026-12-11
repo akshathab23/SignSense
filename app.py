@@ -10,6 +10,8 @@ Beginner Tips:
 - Change N_ESTIMATORS / MAX_DEPTH to adjust Random Forest settings.
 """
 
+import os
+
 import matplotlib.pyplot as plt
 import pandas as pd
 import streamlit as st
@@ -20,18 +22,21 @@ from data_utils import (
     MIN_RECOMMENDED_IMAGES,
     NUM_AUGMENTATIONS,
     OFFICIAL_DATASET_CACHE_DIR,
+    PRETRAINED_MODEL_SHA256,
     cleanup_temp_dir,
     collect_valid_image_samples,
     download_and_prepare_official_dataset,
     find_dataset_structure,
     load_and_preprocess_dataset,
     preprocess_single_uploaded_image,
+    resolve_pretrained_model_path,
     safe_extract_zip,
 )
 from ml_model import (
     DEFAULT_MAX_DEPTH,
     DEFAULT_N_ESTIMATORS,
     DEFAULT_RANDOM_STATE,
+    load_pretrained_bundle,
     plot_confusion_matrix,
     predict_sign,
     run_model_comparison,
@@ -399,9 +404,66 @@ elif page == "Dataset":
 elif page == "Train Model":
     st.header("Train & Compare Models")
 
+    st.subheader("Option 1: Load Pre-trained Models (Recommended for Render)")
+    st.caption(
+        "Loads the pre-trained Models A, B, and C (`signsense_pretrained.joblib`) "
+        "without running memory-heavy training on the server. "
+        "Works directly without downloading the dataset."
+    )
+    if st.button("📦 Load Pre-trained Models", type="primary"):
+        pt_box = st.empty()
+        pt_bar = st.progress(0.0)
+
+        def _on_pt_progress(msg: str, frac: float) -> None:
+            pt_box.info(msg)
+            pt_bar.progress(frac)
+
+        try:
+            bundle_path = resolve_pretrained_model_path(
+                local_dir=os.path.dirname(os.path.abspath(__file__)),
+                progress_callback=_on_pt_progress,
+            )
+            pt_box.info("Loading and validating pre-trained models...")
+            pt_bar.progress(0.95)
+            bundle = load_pretrained_bundle(
+                bundle_path, expected_sha256=PRETRAINED_MODEL_SHA256
+            )
+
+            comp = bundle["comparison_results"]
+            cfg = bundle["comparison_config"]
+            best_key = comp["best_key"]
+
+            st.session_state["dataset_signature"]  = cfg["dataset_signature"]
+            st.session_state["train_ratio_pct"]    = cfg["train_ratio_pct"]
+            st.session_state["random_seed"]        = cfg["random_seed"]
+            st.session_state["num_augmentations"]  = cfg["num_augmentations"]
+            st.session_state["comparison_results"] = comp
+            st.session_state["comparison_config"]  = cfg
+            st.session_state["selected_key"]       = best_key
+            st.session_state["selected_result"]    = comp["results"][best_key]
+
+            if bundle.get("version_warning"):
+                st.warning(bundle["version_warning"])
+
+            st.success(
+                f"Pre-trained Models A, B, and C loaded! "
+                f"Best model: **{comp['results'][best_key]['label']}** "
+                f"({comp['results'][best_key]['accuracy']*100:.2f}% accuracy)."
+            )
+        except ValueError as err:
+            st.error(f"Pre-trained Model Error: {err}")
+        except Exception as err:
+            st.error(f"Failed to load pre-trained models: {err}")
+        finally:
+            pt_box.empty()
+            pt_bar.empty()
+
+    st.divider()
+    st.subheader("Option 2: Train Models Locally from Uploaded/Downloaded Dataset")
+
     info = st.session_state.get("dataset_info")
     if not info:
-        st.warning("Please upload a valid dataset in the **Dataset** section first.")
+        st.warning("To train from scratch, please upload or download a dataset in the **Dataset** section first.")
     else:
         # --- Explain the approach ---
         with st.expander("How the two feature methods work", expanded=False):
