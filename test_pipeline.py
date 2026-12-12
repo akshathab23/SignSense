@@ -614,6 +614,55 @@ def test_16_download_caching_checksum_and_interruption():
     print("[PASS] 16. Download, SHA-256 check, local caching, and interruption handling")
 
 
+def test_17_balanced_subset_sampling():
+    """
+    Verify balanced 1,000-image subset creation:
+    - Selects exactly 1,000 images across all 26 classes (38-39 per class)
+    - Reproducible with fixed random_state
+    - Does not delete or modify original files
+    - Produces an 80/20 split (800 train / 200 test) with zero leakage
+    """
+    all_26 = tuple(chr(c) for c in range(ord("a"), ord("z") + 1))
+    buf = _build_test_zip(classes=all_26, samples_per_class=50)  # 1,300 images
+    ex = data_utils.safe_extract_zip(buf)
+    try:
+        info = data_utils.find_dataset_structure(ex)
+        assert info["total_images"] == 1300
+
+        sub1 = data_utils.create_balanced_subset(
+            info["image_paths"], target_total=1000, random_state=42
+        )
+        sub2 = data_utils.create_balanced_subset(
+            info["image_paths"], target_total=1000, random_state=42
+        )
+        assert sub1 == sub2, "Balanced subset must be reproducible with same seed"
+        assert sorted(sub1.keys()) == list(all_26), "All 26 classes must be represented"
+        counts = [len(sub1[c]) for c in all_26]
+        assert sum(counts) == 1000, f"Expected 1000 images, got {sum(counts)}"
+        assert all(c in (38, 39) for c in counts), f"Unexpected per-class counts: {set(counts)}"
+
+        # Original dataset untouched
+        info_after = data_utils.find_dataset_structure(ex)
+        assert info_after["total_images"] == 1300
+
+        # Run 80/20 comparison on 1,000-image subset
+        comp = ml_model.run_model_comparison(
+            image_paths_dict=sub1,
+            class_names=sorted(sub1.keys()),
+            train_ratio=0.80,
+            random_state=42,
+            image_size=(32, 32),
+            n_estimators=20,
+            max_depth=25,
+            num_augmentations=1,
+        )
+        assert comp["orig_train_count"] == 800, f"Expected 800 train, got {comp['orig_train_count']}"
+        assert comp["orig_test_count"] == 200, f"Expected 200 test, got {comp['orig_test_count']}"
+        print("[PASS] 17. Balanced 1,000-image subset (26 classes, 38-39/class, 800/200 split)")
+    finally:
+        data_utils.cleanup_temp_dir(ex)
+
+
 # ==============================================================================
 # RUNNER
 # ==============================================================================
@@ -635,6 +684,7 @@ if __name__ == "__main__":
         test_14_nonsquare_letterboxing_preserves_aspect_ratio,
         test_15_sha256_and_official_validation,
         test_16_download_caching_checksum_and_interruption,
+        test_17_balanced_subset_sampling,
     ]
     failures = []
     for t in tests:

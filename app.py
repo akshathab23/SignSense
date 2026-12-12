@@ -21,6 +21,7 @@ import streamlit as st
 from PIL import Image
 
 from data_utils import (
+    DEFAULT_BALANCED_SUBSET_SIZE,
     DEFAULT_IMAGE_SIZE,
     MIN_RECOMMENDED_IMAGES,
     NUM_AUGMENTATIONS,
@@ -28,6 +29,7 @@ from data_utils import (
     PRETRAINED_SPLIT_ASSETS,
     cleanup_temp_dir,
     collect_valid_image_samples,
+    create_balanced_subset,
     download_and_prepare_official_dataset,
     find_dataset_structure,
     load_and_preprocess_dataset,
@@ -121,6 +123,7 @@ def _init_state() -> None:
         "train_ratio_pct": 80,
         "random_seed": DEFAULT_RANDOM_STATE,
         "num_augmentations": NUM_AUGMENTATIONS,
+        "use_balanced_subset": True,
     }
     for k, v in defaults.items():
         if k not in st.session_state:
@@ -149,6 +152,8 @@ def _comparison_is_current() -> bool:
         "max_depth":         MAX_DEPTH,
         "num_augmentations": st.session_state.get("num_augmentations"),
     }
+    if "use_balanced_subset" in cfg:
+        want["use_balanced_subset"] = bool(st.session_state.get("use_balanced_subset"))
     return cfg == want
 
 
@@ -544,6 +549,41 @@ elif page == "Train Model":
         st.session_state["random_seed"]       = int(random_seed)
         st.session_state["num_augmentations"] = int(num_aug)
 
+        use_balanced_subset = st.checkbox(
+            f"Use fast balanced {DEFAULT_BALANCED_SUBSET_SIZE:,}-image subset (recommended for quick training)",
+            value=bool(st.session_state["use_balanced_subset"]),
+            help=(
+                "Samples a balanced subset (~38–39 images per class, 1,000 total) using "
+                "reproducible stratified sampling (~800 train / ~200 test). "
+                "The original dataset is never modified."
+            ),
+        )
+        st.session_state["use_balanced_subset"] = bool(use_balanced_subset)
+
+        active_image_paths = info["image_paths"]
+        if use_balanced_subset and info["total_images"] > DEFAULT_BALANCED_SUBSET_SIZE:
+            active_image_paths = create_balanced_subset(
+                info["image_paths"],
+                target_total=DEFAULT_BALANCED_SUBSET_SIZE,
+                random_state=int(random_seed),
+            )
+            subset_total = sum(len(v) for v in active_image_paths.values())
+            st.info(
+                f"Training subset active: **{subset_total:,}** images across "
+                f"**{len(active_image_paths)}** classes "
+                f"(original {info['total_images']:,}-image dataset remains untouched)."
+            )
+            with st.expander("View Reduced Subset Per-Class Sample Counts", expanded=False):
+                sub_df = pd.DataFrame(
+                    {
+                        "Sign Class": sorted(active_image_paths.keys()),
+                        "Subset Samples": [
+                            len(active_image_paths[c]) for c in sorted(active_image_paths.keys())
+                        ],
+                    }
+                )
+                st.dataframe(sub_df, use_container_width=True, hide_index=True, height=260)
+
         if st.session_state["comparison_results"] is not None and not _comparison_is_current():
             st.warning("Settings changed — click **Run Comparison** to retrain.")
 
@@ -556,6 +596,7 @@ elif page == "Train Model":
                     int(random_seed),
                     IMAGE_SIZE,
                     int(num_aug),
+                    bool(use_balanced_subset),
                 )
                 cached = (
                     st.session_state.get("feature_cache")
@@ -572,8 +613,8 @@ elif page == "Train Model":
 
                 try:
                     comp = run_model_comparison(
-                        image_paths_dict=info["image_paths"],
-                        class_names=info["class_names"],
+                        image_paths_dict=active_image_paths,
+                        class_names=sorted(active_image_paths.keys()),
                         train_ratio=train_pct / 100.0,
                         random_state=int(random_seed),
                         image_size=IMAGE_SIZE,
@@ -587,6 +628,14 @@ elif page == "Train Model":
                     progress_box.empty()
                     progress_bar.empty()
 
+                is_reduced = use_balanced_subset and info["total_images"] > DEFAULT_BALANCED_SUBSET_SIZE
+                comp["training_source"] = (
+                    f"Reduced {sum(len(v) for v in active_image_paths.values()):,}-image balanced subset "
+                    f"(sampled from {info['total_images']:,} images)"
+                    if is_reduced
+                    else f"Full uploaded/downloaded dataset ({info['total_images']:,} images)"
+                )
+
                 st.session_state["feature_cache"] = comp.get("feature_bundle")
                 st.session_state["feature_cache_key"] = cache_key
                 st.session_state["comparison_results"] = comp
@@ -598,6 +647,7 @@ elif page == "Train Model":
                     "n_estimators":      N_ESTIMATORS,
                     "max_depth":         MAX_DEPTH,
                     "num_augmentations": int(num_aug),
+                    "use_balanced_subset": bool(use_balanced_subset),
                 }
 
                 if comp.get("skipped_images", 0) > 0:
@@ -651,6 +701,11 @@ elif page == "Results":
     else:
         # --- Comparison table ---
         st.subheader("Model Comparison (same test split for all)")
+        training_source = comp.get(
+            "training_source",
+            "Pre-trained models (full 12,637-image official dataset)",
+        )
+        st.info(f"**Evaluation Source:** {training_source}")
         df_cmp = comp["comparison_df"]
         best_key = comp["best_key"]
 

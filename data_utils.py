@@ -52,6 +52,9 @@ SUPPORTED_IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png")
 # Minimum recommended genuine images for this project
 MIN_RECOMMENDED_IMAGES = 1000
 
+# Default balanced subset size for fast local training from scratch
+DEFAULT_BALANCED_SUBSET_SIZE = 1000
+
 # Official SignSense dataset (GitHub Release v1.0-dataset)
 OFFICIAL_DATASET_URL = (
     "https://github.com/akshathab23/SignSense/releases/download/v1.0-dataset/dataset_ISL.zip"
@@ -837,6 +840,61 @@ def collect_valid_image_samples(
 
     valid_classes = sorted(list(set(labels)))
     return valid_paths, labels, valid_classes, skipped_count
+
+
+def create_balanced_subset(
+    image_paths: Dict[str, List[str]],
+    target_total: int = DEFAULT_BALANCED_SUBSET_SIZE,
+    random_state: int = 42,
+) -> Dict[str, List[str]]:
+    """
+    Create a reproducible, balanced subset of target_total image paths across
+    all classes without modifying or deleting any original dataset files.
+
+    For 26 classes and target_total=1000:
+    - 12 classes receive 39 images, 14 classes receive 38 images (total = 1,000).
+    - If total available images <= target_total, returns all available paths.
+    """
+    classes = sorted(image_paths.keys())
+    if not classes:
+        raise ValueError("No classes found in dataset.")
+
+    total_available = sum(len(image_paths[c]) for c in classes)
+    if total_available <= target_total:
+        return {c: list(image_paths[c]) for c in classes}
+
+    n_classes = len(classes)
+    base = target_total // n_classes
+    remainder = target_total % n_classes
+
+    quotas: Dict[str, int] = {}
+    for idx, cls in enumerate(classes):
+        want = base + (1 if idx < remainder else 0)
+        quotas[cls] = min(want, len(image_paths[cls]))
+
+    # Redistribute any shortfall if a class had fewer images than its quota
+    assigned = sum(quotas.values())
+    while assigned < target_total:
+        progressed = False
+        for cls in classes:
+            if assigned >= target_total:
+                break
+            if quotas[cls] < len(image_paths[cls]):
+                quotas[cls] += 1
+                assigned += 1
+                progressed = True
+        if not progressed:
+            break
+
+    rng = np.random.default_rng(random_state)
+    subset: Dict[str, List[str]] = {}
+    for cls in classes:
+        paths = image_paths[cls]
+        k = quotas[cls]
+        chosen_idx = sorted(rng.choice(len(paths), size=k, replace=False).tolist())
+        subset[cls] = [paths[i] for i in chosen_idx]
+
+    return subset
 
 
 def extract_features_from_paths(
